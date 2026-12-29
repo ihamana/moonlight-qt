@@ -5,6 +5,10 @@
 
 #include "SDL_compat.h"
 
+#ifdef Q_OS_WIN32
+#include "printscreenhook.h"
+#endif
+
 #include <QSet>
 #include <QStringList>
 
@@ -231,6 +235,9 @@ private:
     int m_GamepadMask;
     GamepadState m_GamepadState[MAX_GAMEPADS];
     QSet<uint32_t> m_KeysDown;
+#ifdef Q_OS_WIN32
+    std::unique_ptr<PrintScreenHook> m_PrintScreenHook;
+#endif
     bool m_FakeMouseCaptureActive;
     bool m_KeyboardCaptureActive;
     QString m_OldIgnoreDevices;

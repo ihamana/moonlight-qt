@@ -267,6 +267,12 @@ SdlInputHandler::~SdlInputHandler()
 void SdlInputHandler::setWindow(SDL_Window *window)
 {
     m_Window = window;
+
+#ifdef Q_OS_WIN32
+    if (!m_PrintScreenHook) {
+        m_PrintScreenHook.reset(new PrintScreenHook());
+    }
+#endif
 }
 
 void SdlInputHandler::notifyFocusLost()

@@ -243,6 +243,11 @@ HEADERS += \
     streaming/video/overlaymanager.h \
     backend/systemproperties.h
 
+win32 {
+    SOURCES += streaming/input/printscreenhook.cpp
+    HEADERS += streaming/input/printscreenhook.h
+}
+
 # Platform-specific renderers and decoders
 ffmpeg {
     message(FFmpeg decoder selected)
