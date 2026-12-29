@@ -597,6 +597,7 @@ Session::Session(QSharedPointer<NvComputer> computer, NvApp& app, StreamingPrefe
       m_UnexpectedTermination(true), // Failure prior to streaming is unexpected
       m_TerminationErrorCode(0),
       m_InputHandler(nullptr),
+      m_ClipboardStatusVisible(false),
       m_MouseEmulationRefCount(0),
       m_FlushingWindowEventsRef(0),
       m_ShouldExit(false),
@@ -1646,6 +1647,33 @@ void Session::notifyMouseEmulationMode(bool enabled)
     }
 }
 
+void Session::cancelClipboardTransfer()
+{
+    if (m_ClipboardSync) {
+        m_ClipboardSync->cancelTransfer();
+    }
+}
+
+void Session::updateClipboardStatus()
+{
+    // Don't display the overlay if mouse emulation is already using it
+    if (m_MouseEmulationRefCount > 0) {
+        m_ClipboardStatusVisible = false;
+        return;
+    }
+
+    // We re-use the status update overlay for clipboard transfers
+    const QByteArray& status = m_ClipboardSync->statusText();
+    if (!status.isEmpty()) {
+        m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, status.constData());
+        m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
+    }
+    else if (m_ClipboardStatusVisible) {
+        m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
+    }
+    m_ClipboardStatusVisible = !status.isEmpty();
+}
+
 class AsyncConnectionStartThread : public QThread
 {
 public:
@@ -1871,6 +1899,9 @@ void Session::interrupt()
 
 void Session::dispatchDeferredCleanup()
 {
+    // Stop clipboard transfers while the connection is still valid
+    m_ClipboardSync.reset();
+
     // Interrupt the connection immediately so moonlight-common-c does not
     // spawn new termination callbacks before LiStopConnection() runs.
     LiInterruptConnection();
@@ -2089,10 +2120,22 @@ void Session::exec()
     // Switch to async logging mode when we enter the SDL loop
     StreamUtils::enterAsyncLoggingMode();
 
+    m_ClipboardSync = ClipboardSync::create(m_Computer, *m_Preferences, m_Window);
+
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.
     SDL_Event event;
+    Uint32 lastClipboardTick = SDL_GetTicks();
     for (;;) {
+        // Not every platform reports clipboard changes reliably, so check regularly too
+        if (m_ClipboardSync && SDL_TICKS_PASSED(SDL_GetTicks(), lastClipboardTick + 500)) {
+            lastClipboardTick = SDL_GetTicks();
+            m_ClipboardSync->checkLocalClipboard();
+            if (m_ClipboardSync->handleTick()) {
+                updateClipboardStatus();
+            }
+        }
+
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -2168,6 +2211,11 @@ void Session::exec()
                 m_InputHandler->setAdaptiveTriggers((uint16_t)(uintptr_t)event.user.data1,
                                                     (DualSenseOutputReport *)event.user.data2);
                 break;
+            case SDL_CODE_CLIPBOARD_SYNC:
+                if (m_ClipboardSync && m_ClipboardSync->handleEvent()) {
+                    updateClipboardStatus();
+                }
+                break;
             case SDL_CODE_MOUSE_EMULATION_TICK:
                 m_InputHandler->handleMouseEmulationTick((int)(uintptr_t)event.user.data1);
                 break;
@@ -2184,12 +2232,18 @@ void Session::exec()
                     m_AudioMuted = true;
                 }
                 m_InputHandler->notifyFocusLost();
+                if (m_ClipboardSync) {
+                    m_ClipboardSync->notifyFocusLost();
+                }
                 break;
             case SDL_WINDOWEVENT_FOCUS_GAINED:
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted = false;
                 }
                 m_InputHandler->notifyFocusGained();
+                if (m_ClipboardSync) {
+                    m_ClipboardSync->notifyFocusGained();
+                }
                 break;
             case SDL_WINDOWEVENT_LEAVE:
                 m_InputHandler->notifyMouseLeave();
@@ -2422,6 +2476,11 @@ void Session::exec()
         case SDL_CONTROLLERDEVICEADDED:
         case SDL_CONTROLLERDEVICEREMOVED:
             m_InputHandler->handleControllerDeviceEvent(&event.cdevice);
+            break;
+        case SDL_CLIPBOARDUPDATE:
+            if (m_ClipboardSync) {
+                m_ClipboardSync->notifyClipboardUpdate();
+            }
             break;
         case SDL_JOYDEVICEADDED:
             m_InputHandler->handleJoystickArrivalEvent(&event.jdevice);

@@ -121,6 +121,7 @@ public:
     QVector<NvDisplayMode> displayModes;
     int maxLumaPixelsHEVC;
     int serverCodecModeSupport;
+    int clipboardSupport;
     QString gpuModel;
     bool isSupportedServerVersion;
     QString legacyUniqueId;

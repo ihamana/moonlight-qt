@@ -9,6 +9,7 @@
 #include "backend/nvcomputer.h"
 #include "settings/streamingpreferences.h"
 #include "input/input.h"
+#include "clipboard/clipboardsync.h"
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
@@ -127,6 +128,8 @@ public:
 
     void setShouldExit(bool quitHostApp = false);
 
+    void cancelClipboardTransfer();
+
 signals:
     void stageStarting(QString stage);
 
@@ -172,6 +175,8 @@ private:
     void toggleFullscreen();
 
     void notifyMouseEmulationMode(bool enabled);
+
+    void updateClipboardStatus();
 
     void updateOptimalWindowDisplayMode();
 
@@ -261,6 +266,8 @@ private:
     bool m_UnexpectedTermination;
     int m_TerminationErrorCode;
     SdlInputHandler* m_InputHandler;
+    std::unique_ptr<ClipboardSync> m_ClipboardSync;
+    bool m_ClipboardStatusVisible;
     int m_MouseEmulationRefCount;
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;

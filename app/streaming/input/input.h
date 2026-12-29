@@ -182,6 +182,7 @@ private:
         KeyComboTogglePointerRegionLock,
         KeyComboQuitAndExit,
         KeyComboToggleKeyboardGrab,
+        KeyComboCancelClipboardTransfer,
         KeyComboMax
     };
 

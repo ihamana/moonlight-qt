@@ -158,6 +158,9 @@ public:
     void setHttpsPort(uint16_t port);
     void setTrueUid(bool useTrueUid);
 
+    // Reuses connections for several requests. Only supported by Sunshine.
+    void setKeepAlive(bool keepAlive);
+
     NvAddress address();
 
     QSslCertificate serverCert();
@@ -221,4 +224,5 @@ private:
     QSslCertificate m_ServerCert;
     bool m_PreferHttps;
     bool m_UseTrueUid;
+    bool m_KeepAlive = false;
 };

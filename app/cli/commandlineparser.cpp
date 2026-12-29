@@ -372,6 +372,8 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     parser.addToggleOption("audio-on-host", "audio on host PC");
     parser.addToggleOption("frame-pacing", "frame pacing");
     parser.addToggleOption("mute-on-focus-loss", "mute audio when Moonlight window loses focus");
+    parser.addToggleOption("clipboard-text", "copied text and image synchronization");
+    parser.addToggleOption("clipboard-files", "copied file synchronization");
     parser.addToggleOption("background-gamepad", "background gamepad input");
     parser.addToggleOption("reverse-scroll-direction", "inverted scroll direction");
     parser.addToggleOption("swap-gamepad-buttons", "swap A/B and X/Y gamepad buttons (Nintendo-style)");
@@ -484,6 +486,12 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
 
     // Resolve --frame-pacing and --no-frame-pacing options
     preferences->framePacing = parser.getToggleOptionValue("frame-pacing", preferences->framePacing);
+
+    // Resolve --clipboard-text and --no-clipboard-text options
+    preferences->clipboardSyncText = parser.getToggleOptionValue("clipboard-text", preferences->clipboardSyncText);
+
+    // Resolve --clipboard-files and --no-clipboard-files options
+    preferences->clipboardSyncFiles = parser.getToggleOptionValue("clipboard-files", preferences->clipboardSyncFiles);
 
     // Resolve --mute-on-focus-loss and --no-mute-on-focus-loss options
     preferences->muteOnFocusLoss = parser.getToggleOptionValue("mute-on-focus-loss", preferences->muteOnFocusLoss);

@@ -134,6 +134,11 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].scanCode = SDL_SCANCODE_K;
     m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].enabled = WMUtils::isRunningDesktopEnvironment();
 
+    m_SpecialKeyCombos[KeyComboCancelClipboardTransfer].keyCombo = KeyComboCancelClipboardTransfer;
+    m_SpecialKeyCombos[KeyComboCancelClipboardTransfer].keyCode = SDLK_b;
+    m_SpecialKeyCombos[KeyComboCancelClipboardTransfer].scanCode = SDL_SCANCODE_B;
+    m_SpecialKeyCombos[KeyComboCancelClipboardTransfer].enabled = true;
+
     m_OldIgnoreDevices = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
     m_OldIgnoreDevicesExcept = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
 

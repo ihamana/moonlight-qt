@@ -1421,6 +1421,44 @@ Flickable {
                 }
 
                 CheckBox {
+                    id: clipboardTextCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    text: qsTr("Synchronize copied text and images with the host")
+                    font.pointSize: 12
+                    visible: SystemProperties.hasDesktopEnvironment
+                    checked: StreamingPreferences.clipboardSyncText
+                    onCheckedChanged: {
+                        StreamingPreferences.clipboardSyncText = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Text and images copied on one computer, such as screenshots, can be pasted on the other one while streaming. The current clipboard is sent to the host whenever you switch to the stream.") + "\n\n" +
+                                  qsTr("NOTE: This requires a Windows host running a version of Sunshine with clipboard support.")
+                }
+
+                CheckBox {
+                    id: clipboardFilesCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    text: qsTr("Synchronize copied files with the host")
+                    font.pointSize: 12
+                    visible: SystemProperties.hasDesktopEnvironment && Qt.platform.os === "windows"
+                    checked: StreamingPreferences.clipboardSyncFiles
+                    onCheckedChanged: {
+                        StreamingPreferences.clipboardSyncFiles = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Files and folders are transferred as soon as they are copied and can be pasted once the transfer has finished. Files that were copied before the stream started are not transferred.") + "\n\n" +
+                                  qsTr("You can cancel a transfer while streaming using Ctrl+Alt+Shift+B.")
+                }
+
+                CheckBox {
                     id: absoluteTouchCheck
                     hoverEnabled: true
                     width: parent.width

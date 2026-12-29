@@ -24,6 +24,9 @@
 #define RESUME_TIMEOUT_MS 30000
 #define QUIT_TIMEOUT_MS 30000
 
+// Must be shorter than Sunshine's own timeout to avoid using a connection that is being closed
+#define KEEP_ALIVE_TIMEOUT_SECS 3
+
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
 #define XML_NAME_EQUALS(x, y) ((x) == (y))
 #else
@@ -116,6 +119,11 @@ void NvHTTP::setServerCert(QSslCertificate serverCert)
 void NvHTTP::setPreferHttps(bool preferHttps)
 {
     m_PreferHttps = preferHttps;
+}
+
+void NvHTTP::setKeepAlive(bool keepAlive)
+{
+    m_KeepAlive = keepAlive;
 }
 
 void NvHTTP::setAddress(NvAddress address)
@@ -666,11 +674,11 @@ NvHTTP::openConnection(QUrl url,
 
     // Use fine-grained idle timeouts to avoid calling QNetworkAccessManager::clearAccessCache(),
     // which tears down the NAM's global thread each time. We must not keep persistent connections
-    // or GFE will puke.
+    // or GFE will puke, unless the caller knows that the host supports them.
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
-    request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, -1);
+    request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, m_KeepAlive ? KEEP_ALIVE_TIMEOUT_SECS : -1);
 #elif QT_VERSION >= QT_VERSION_CHECK(6, 3, 0)
-    request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, 0);
+    request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, m_KeepAlive ? KEEP_ALIVE_TIMEOUT_SECS : 0);
 #endif
 
     auto sslErrorsConnection = connect(m_Nam, &QNetworkAccessManager::sslErrors, this, &NvHTTP::handleSslErrors);
@@ -729,7 +737,9 @@ NvHTTP::openConnection(QUrl url,
 
 #if QT_VERSION < QT_VERSION_CHECK(6, 3, 0)
     // If we couldn't use fine-grained connection idle timeouts, kill them all now
-    m_Nam->clearAccessCache();
+    if (!m_KeepAlive) {
+        m_Nam->clearAccessCache();
+    }
 #endif
     disconnect(sslErrorsConnection);
 

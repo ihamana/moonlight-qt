@@ -184,6 +184,12 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         updateKeyboardGrabState();
         break;
 
+    case KeyComboCancelClipboardTransfer:
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Detected clipboard transfer cancel combo");
+        Session::get()->cancelClipboardTransfer();
+        break;
+
     default:
         Q_UNREACHABLE();
     }
