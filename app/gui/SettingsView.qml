@@ -1454,8 +1454,28 @@ Flickable {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
                     ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Files and folders are transferred as soon as they are copied and can be pasted once the transfer has finished. Files that were copied before the stream started are not transferred.") + "\n\n" +
+                    ToolTip.text: qsTr("Files and folders copied on one computer can be pasted on the other one while streaming. Files that were copied before the stream started are not transferred.") + "\n\n" +
                                   qsTr("You can cancel a transfer while streaming using Ctrl+Alt+Shift+B.")
+                }
+
+                CheckBox {
+                    id: clipboardDeferFilesCheck
+                    hoverEnabled: true
+                    width: parent.width
+                    text: qsTr("Transfer copied files when they are pasted")
+                    font.pointSize: 12
+                    visible: clipboardFilesCheck.visible
+                    enabled: clipboardFilesCheck.checked
+                    checked: StreamingPreferences.clipboardDeferFiles
+                    onCheckedChanged: {
+                        StreamingPreferences.clipboardDeferFiles = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 10000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Files can be pasted immediately after they were copied, but only while the stream is running and only in applications that accept files that aren't on the disk, such as File Explorer.") + "\n\n" +
+                                  qsTr("If this is disabled, files are transferred as soon as they are copied and can be pasted once the transfer has finished.")
                 }
 
                 CheckBox {

@@ -246,8 +246,12 @@ HEADERS += \
     backend/systemproperties.h
 
 win32 {
-    SOURCES += streaming/input/printscreenhook.cpp
-    HEADERS += streaming/input/printscreenhook.h
+    SOURCES += \
+        streaming/clipboard/virtualfiles.cpp \
+        streaming/input/printscreenhook.cpp
+    HEADERS += \
+        streaming/clipboard/virtualfiles.h \
+        streaming/input/printscreenhook.h
 }
 
 # Platform-specific renderers and decoders

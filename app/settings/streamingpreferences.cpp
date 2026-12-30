@@ -52,6 +52,7 @@
 #define SER_KEEPAWAKE "keepawake"
 #define SER_CLIPBOARDTEXT "clipboardtext"
 #define SER_CLIPBOARDFILES "clipboardfiles"
+#define SER_CLIPBOARDDEFERFILES "clipboarddeferfiles"
 #define SER_LANGUAGE "language"
 #define SER_RENDERER "renderer"
 
@@ -155,6 +156,7 @@ void StreamingPreferences::reload()
     keepAwake = settings.value(SER_KEEPAWAKE, true).toBool();
     clipboardSyncText = settings.value(SER_CLIPBOARDTEXT, true).toBool();
     clipboardSyncFiles = settings.value(SER_CLIPBOARDFILES, true).toBool();
+    clipboardDeferFiles = settings.value(SER_CLIPBOARDDEFERFILES, true).toBool();
     enableHdr = settings.value(SER_HDR, false).toBool();
     captureSysKeysMode = static_cast<CaptureSysKeysMode>(settings.value(SER_CAPTURESYSKEYS,
                                                          static_cast<int>(CaptureSysKeysMode::CSK_OFF)).toInt());
@@ -368,6 +370,7 @@ void StreamingPreferences::save()
     settings.setValue(SER_KEEPAWAKE, keepAwake);
     settings.setValue(SER_CLIPBOARDTEXT, clipboardSyncText);
     settings.setValue(SER_CLIPBOARDFILES, clipboardSyncFiles);
+    settings.setValue(SER_CLIPBOARDDEFERFILES, clipboardDeferFiles);
 }
 
 int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)

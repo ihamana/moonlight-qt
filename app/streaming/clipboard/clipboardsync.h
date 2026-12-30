@@ -4,6 +4,7 @@
 #include "settings/streamingpreferences.h"
 #include "SDL_compat.h"
 
+#include <QDateTime>
 #include <QMutex>
 #include <QSharedPointer>
 #include <QStringList>
@@ -20,9 +21,13 @@
 // Synchronizes the local clipboard with the host while streaming.
 //
 // The clipboard itself is only accessed on the main thread. Network and file
-// operations run on two worker threads: one waits for the host's clipboard and
-// downloads from it, the other one uploads. Whatever was copied last wins, so
+// operations run on worker threads: one waits for the host's clipboard and
+// downloads from it, another one uploads. Whatever was copied last wins, so
 // a new copy on either side cancels any transfer that is still in progress.
+//
+// If the host supports it, copied files are only announced to the other side.
+// Two more threads transfer their content when they are pasted there. A new copy
+// doesn't affect a paste that is already in progress.
 class ClipboardSync
 {
 public:
@@ -33,6 +38,7 @@ public:
         bool directory = false;
         QString source;     // Local path (uploads only)
         QByteArray data;    // Content if there is no local path (uploads only)
+        QDateTime modified; // Time of the last change when the file was copied (uploads only)
     };
 
     // Returns nullptr if the host or the user's preferences don't allow synchronization
@@ -70,6 +76,7 @@ private:
         None,
         Text,
         Files,
+        HostFiles,
         Image,
         TooLarge
     };
@@ -79,6 +86,8 @@ private:
         ContentType type = ContentType::None;
         QString text;
         QStringList files;
+        QVector<Entry> hostFiles;   // Files that are downloaded when they are pasted
+        quint64 hostSequence = 0;   // Identifies them on the host
         QByteArray png;     // At least one of these is set for images
         QByteArray dib;     // Content of CF_DIB
     };
@@ -88,9 +97,11 @@ private:
     class Transfer;
     class ReceiveThread;
     class SendThread;
+    class PasteThread;
+    class ServeThread;
 
     ClipboardSync(const QSharedPointer<NvComputer>& computer, bool syncText, bool syncImages, bool syncFiles,
-                  bool compressFiles, SDL_Window* window);
+                  bool compressFiles, bool deferFiles, SDL_Window* window);
 
     // Main thread only
     quint64 clipboardId() const;
@@ -102,12 +113,14 @@ private:
     void postStatus(const QByteArray& text, int durationMs);
     void pushEvent();
     static QString stagingRoot();
+    static bool canDefer(const QVector<Entry>& entries);
 
     const QSharedPointer<NvComputer> m_Computer;
     const bool m_SyncText;
     const bool m_SyncImages;
     const bool m_SyncFiles;
     const bool m_CompressFiles;
+    const bool m_DeferFiles;
     SDL_Window* const m_Window;
 
     bool m_Focused;
@@ -131,4 +144,8 @@ private:
 
     std::unique_ptr<SendThread> m_SendThread;
     std::unique_ptr<ReceiveThread> m_ReceiveThread;
+
+    // Only used if files are transferred when they are pasted
+    std::unique_ptr<PasteThread> m_PasteThread;
+    std::unique_ptr<ServeThread> m_ServeThread;
 };

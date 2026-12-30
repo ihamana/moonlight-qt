@@ -5,6 +5,7 @@
 
 #include <QBuffer>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -14,6 +15,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QQueue>
 #include <QSet>
 #include <QStandardPaths>
@@ -29,6 +31,8 @@
 #include <shlobj.h>
 #include <SDL_syswm.h>
 
+#include "virtualfiles.h"
+
 // Unlike qUncompress(), this can limit the size of the output
 #include <QtZlib/zlib.h>
 #endif
@@ -38,11 +42,14 @@
 #define CLIPBOARD_SUPPORT_FILES 0x2
 #define CLIPBOARD_SUPPORT_IMAGES 0x4
 #define CLIPBOARD_SUPPORT_COMPRESSION 0x8
+#define CLIPBOARD_SUPPORT_DEFERRED_FILES 0x10
 #define MAX_TEXT_SIZE (8 * 1024 * 1024)
 #define MAX_IMAGE_SIZE (64 * 1024 * 1024)
 #define MAX_IMAGE_PIXELS 100000000LL
 #define MAX_CHUNK_SIZE (4 * 1024 * 1024)
 #define MAX_ENTRIES 20000
+#define MAX_OFFERS 4
+#define MAX_DEFERRED_PATH_LENGTH 259
 
 #define MIN_CHUNK_SIZE (64 * 1024)
 #define MAX_COMPRESSED_BYTES_PER_SECOND (40.0 * 1000 * 1000)
@@ -50,6 +57,8 @@
 #define POLL_TIMEOUT_MS 30000
 #define TRANSFER_TIMEOUT_MS 60000
 #define RETRY_DELAY_MS 2000
+#define WITHDRAW_TIMEOUT_MS 1500
+#define CANCEL_GRACE_MS 2000
 #define PROGRESS_DELAY_MS 700
 #define PROGRESS_INTERVAL_MS 250
 #define RESULT_DURATION_MS 3000
@@ -417,7 +426,7 @@ private:
                 m_Parent->postContent(content, m_Parent->m_LocalGeneration);
             }
             else if (kind == "files" && m_Parent->m_SyncFiles) {
-                download(http, sequence, state["files"].toArray());
+                receiveFiles(http, sequence, state["files"].toArray());
             }
             else if (kind == "image" && m_Parent->m_SyncImages) {
                 downloadImage(http, sequence, state["size"].toDouble());
@@ -463,7 +472,7 @@ private:
         }
     }
 
-    void download(NvHTTP& http, quint64 sequence, const QJsonArray& files)
+    void receiveFiles(NvHTTP& http, quint64 sequence, const QJsonArray& files)
     {
         const quint64 generation = m_Parent->m_LocalGeneration;
         QVector<Entry> entries;
@@ -488,6 +497,19 @@ private:
             entries.append(entry);
         }
 
+        if (m_Parent->m_DeferFiles && canDefer(entries)) {
+            Content content;
+            content.type = ContentType::HostFiles;
+            content.hostFiles = entries;
+            content.hostSequence = sequence;
+            m_Parent->postContent(content, generation);
+            return;
+        }
+        download(http, sequence, entries, totalBytes, generation);
+    }
+
+    void download(NvHTTP& http, quint64 sequence, const QVector<Entry>& entries, quint64 totalBytes, quint64 generation)
+    {
         Transfer transfer(m_Parent, "Receiving", "files", totalBytes);
         const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
         QDir root(stagingRoot());
@@ -626,6 +648,411 @@ private:
     QWaitCondition m_Wake;
     std::atomic<bool> m_Stop;
     QQueue<QString> m_Published;
+};
+
+// Downloads files from the host while they are being pasted on this PC
+class ClipboardSync::PasteThread : public QThread
+{
+public:
+    explicit PasteThread(ClipboardSync* parent) : m_Parent(parent), m_Stop(false)
+    {
+        setObjectName("Clipboard Paste");
+    }
+
+#ifdef Q_OS_WIN32
+    // Replaces the content of the clipboard
+    void offer(const QVector<Entry>& entries, quint64 sequence)
+    {
+        QVector<VirtualFiles::File> files;
+        for (const Entry& entry : entries) {
+            VirtualFiles::File file;
+            file.path = entry.path;
+            file.size = entry.size;
+            file.directory = entry.directory;
+            files.append(file);
+        }
+
+        // Applications may still paste from earlier offers. Offers must not be destroyed
+        // with the lock held, because their threads could be waiting for it.
+        QVector<std::shared_ptr<Offer>> finished;
+        auto offer = std::make_shared<Offer>();
+        offer->entries = entries;
+        offer->sequence = sequence;
+        const std::weak_ptr<Offer> weakOffer = offer;
+        QMutexLocker locker(&m_Lock);
+        offer->files.reset(new VirtualFiles(files, [this, weakOffer](quint32 request, int index, quint64 offset) {
+            QMutexLocker locker(&m_Lock);
+            m_Requests.enqueue({weakOffer, request, index, offset});
+            m_Wake.wakeAll();
+        }));
+
+        for (int i = m_Offers.size() - 1; i >= 0; i--) {
+            if (m_Offers[i]->files->isFinished()) {
+                finished.append(m_Offers.takeAt(i));
+            }
+        }
+        m_Offers.append(offer);
+        locker.unlock();
+    }
+
+    void cancel()
+    {
+        QVector<std::shared_ptr<Offer>> offers;
+        {
+            QMutexLocker locker(&m_Lock);
+            offers = m_Offers;
+            m_Requests.clear();
+        }
+        for (const std::shared_ptr<Offer>& offer : offers) {
+            offer->files->cancel();
+        }
+    }
+#endif
+
+    void stop()
+    {
+        {
+            QMutexLocker locker(&m_Lock);
+            m_Stop = true;
+            m_Wake.wakeAll();
+        }
+        quit();
+        wait();
+
+#ifdef Q_OS_WIN32
+        // This removes the files from the clipboard, because they can't be downloaded anymore
+        QVector<std::shared_ptr<Offer>> offers;
+        {
+            QMutexLocker locker(&m_Lock);
+            offers.swap(m_Offers);
+        }
+        offers.clear();
+#endif
+    }
+
+private:
+#ifdef Q_OS_WIN32
+    struct Offer
+    {
+        QVector<Entry> entries;
+        quint64 sequence;
+        std::unique_ptr<VirtualFiles> files;
+    };
+
+    struct Request
+    {
+        std::weak_ptr<Offer> offer;
+        quint32 id;
+        int index;
+        quint64 offset;
+    };
+
+    void run() override
+    {
+        NvHTTP http(m_Parent->m_Computer.data());
+        http.setKeepAlive(true);
+
+        RateLimiter limiter;
+        CompressionPolicy compression(m_Parent->m_CompressFiles);
+        quint64 lastSequence = 0;
+        int lastIndex = -1;
+        for (;;) {
+            Request request;
+            std::shared_ptr<Offer> offer;
+            {
+                QMutexLocker locker(&m_Lock);
+                while (m_Requests.isEmpty() && !m_Stop) {
+                    m_Wake.wait(&m_Lock);
+                }
+                if (m_Stop) {
+                    return;
+                }
+                request = m_Requests.dequeue();
+                offer = request.offer.lock();
+            }
+            if (!offer) {
+                continue;
+            }
+
+            if (offer->sequence != lastSequence || request.index != lastIndex) {
+                compression = CompressionPolicy(m_Parent->m_CompressFiles);
+                lastSequence = offer->sequence;
+                lastIndex = request.index;
+            }
+            QElapsedTimer timer;
+            timer.start();
+            qint64 receivedBytes = 0;
+            bool compressed = false;
+            const QByteArray data = download(http, *offer, request, limiter, compression, receivedBytes, compressed);
+            offer->files->supply(request.id, data);
+            if (!data.isEmpty()) {
+                sleepFor(limiter.update(receivedBytes, timer.elapsed(), compressed));
+            }
+        }
+    }
+
+    // Returns an empty array on failure
+    QByteArray download(NvHTTP& http, const Offer& offer, const Request& request, const RateLimiter& limiter,
+                        CompressionPolicy& compression, qint64& receivedBytes, bool& compressed)
+    {
+        const quint64 length = std::min<quint64>(compression.chunkSize(limiter), offer.entries[request.index].size - request.offset);
+        const bool compress = compression.shouldCompress(limiter);
+        QByteArray data;
+        try {
+            data = clipboardRequest(http, "file",
+                                    QString("seq=%1&index=%2&offset=%3&length=%4&paste=1").arg(offer.sequence)
+                                        .arg(request.index).arg(request.offset).arg(length) + (compress ? "&compress=1" : ""),
+                                    nullptr, TRANSFER_TIMEOUT_MS);
+        } catch (const std::exception& e) {
+            if (!m_Stop) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Unable to download a pasted file: %s", e.what());
+            }
+            return QByteArray();
+        }
+
+        // The host only compresses data if that makes it smaller
+        receivedBytes = data.size();
+        compressed = compress && receivedBytes > 0 && (quint64)receivedBytes < length;
+        if (compressed) {
+            data = decompressChunk(data, length);
+        }
+        if ((quint64)data.size() != length) {
+            return QByteArray();
+        }
+        compression.update(compress, length, receivedBytes);
+        return data;
+    }
+
+    void sleepFor(int milliseconds)
+    {
+        QMutexLocker locker(&m_Lock);
+        const QDeadlineTimer deadline(milliseconds);
+        while (!m_Stop && m_Wake.wait(&m_Lock, deadline)) {
+            // New requests have to wait too
+        }
+    }
+
+    QVector<std::shared_ptr<Offer>> m_Offers;
+    QQueue<Request> m_Requests;
+#endif
+
+    ClipboardSync* m_Parent;
+    QMutex m_Lock;
+    QWaitCondition m_Wake;
+    std::atomic<bool> m_Stop;
+};
+
+// Uploads local files while they are being pasted on the host
+class ClipboardSync::ServeThread : public QThread
+{
+public:
+    explicit ServeThread(ClipboardSync* parent) : m_Parent(parent), m_Stop(false), m_Version(0), m_CancelTime(0)
+    {
+        setObjectName("Clipboard Serve");
+        m_Clock.start();
+    }
+
+    // Must be called after the host has accepted the files
+    void add(const QString& id, const QVector<Entry>& entries)
+    {
+        QMutexLocker locker(&m_Lock);
+        m_Offers.append({id, entries});
+        if (m_Offers.size() > MAX_OFFERS) {
+            m_Offers.removeFirst();
+        }
+        m_Version++;
+        m_Wake.wakeAll();
+    }
+
+    void cancel()
+    {
+        m_CancelTime = m_Clock.elapsed();
+    }
+
+    void stop()
+    {
+        bool used;
+        {
+            QMutexLocker locker(&m_Lock);
+            m_Stop = true;
+            used = !m_Offers.isEmpty();
+            m_Wake.wakeAll();
+        }
+        quit();
+        wait();
+        if (!used) {
+            return;
+        }
+
+        // The files can't be pasted anymore. Requests need a thread with a working event loop,
+        // and the host withdraws the files by itself later if it doesn't receive this one.
+        const std::unique_ptr<QThread> thread(QThread::create([this]() {
+            NvHTTP http(m_Parent->m_Computer.data());
+            const QByteArray empty;
+            try {
+                clipboardRequest(http, "withdraw", QString(), &empty, WITHDRAW_TIMEOUT_MS);
+            } catch (const std::exception& e) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Unable to withdraw copied files: %s", e.what());
+            }
+        }));
+        thread->start();
+        thread->wait();
+    }
+
+private:
+    struct Offer
+    {
+        QString id;
+        QVector<Entry> entries;
+    };
+
+    void run() override
+    {
+        NvHTTP http(m_Parent->m_Computer.data());
+        http.setKeepAlive(true);
+
+        RateLimiter limiter;
+        CompressionPolicy compression(m_Parent->m_CompressFiles);
+        QString lastFile;
+        while (!m_Stop) {
+            quint64 version;
+            {
+                QMutexLocker locker(&m_Lock);
+                while (m_Offers.isEmpty() && !m_Stop) {
+                    m_Wake.wait(&m_Lock);
+                }
+                version = m_Version;
+            }
+            if (m_Stop) {
+                return;
+            }
+
+            QJsonObject request;
+            try {
+                request = QJsonDocument::fromJson(clipboardRequest(http, "pull", QString(), nullptr, POLL_TIMEOUT_MS)).object();
+            } catch (const QtNetworkReplyException& e) {
+                QMutexLocker locker(&m_Lock);
+                if (e.getError() == QNetworkReply::ContentNotFoundError) {
+                    // All files were replaced on the host's clipboard
+                    if (version == m_Version) {
+                        m_Offers.clear();
+                    }
+                }
+                else if (!m_Stop) {
+                    m_Wake.wait(&m_Lock, RETRY_DELAY_MS);
+                }
+                continue;
+            }
+            const QString id = request["offer"].toString();
+            if (id.isEmpty()) {
+                // Nothing was pasted for a while
+                continue;
+            }
+
+            const QString file = id + "/" + QString::number(request["index"].toInt());
+            if (file != lastFile) {
+                compression = CompressionPolicy(m_Parent->m_CompressFiles);
+                lastFile = file;
+            }
+            const qint64 startTime = m_Clock.elapsed();
+            if (!isCanceled(startTime - CANCEL_GRACE_MS)) {
+                sendChunk(http, id, request, limiter, compression);
+            }
+            if (isCanceled(startTime - CANCEL_GRACE_MS)) {
+                m_CancelTime = 0;
+                const QByteArray empty;
+                try {
+                    clipboardRequest(http, "cancel", "transfer=" + id, &empty, TRANSFER_TIMEOUT_MS);
+                } catch (const std::exception& e) {
+                    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Unable to cancel a paste: %s", e.what());
+                }
+            }
+        }
+    }
+
+    // The user can only mean this paste if they canceled during or shortly before a request
+    bool isCanceled(qint64 since) const
+    {
+        const qint64 time = m_CancelTime;
+        return time != 0 && time >= since;
+    }
+
+    void sendChunk(NvHTTP& http, const QString& id, const QJsonObject& request, RateLimiter& limiter, CompressionPolicy& compression)
+    {
+        Entry entry;
+        const int index = request["index"].toInt(-1);
+        const quint64 offset = (quint64)request["offset"].toDouble();
+        const quint64 length = (quint64)request["length"].toDouble();
+        {
+            QMutexLocker locker(&m_Lock);
+            for (const Offer& offer : m_Offers) {
+                if (offer.id == id && index >= 0 && index < offer.entries.size()) {
+                    entry = offer.entries[index];
+                }
+            }
+        }
+
+        QElapsedTimer timer;
+        timer.start();
+        const QByteArray data = readChunk(entry, offset, std::min<quint64>(length, compression.chunkSize(limiter)));
+        QString query = QString("offer=%1&request=%2").arg(id).arg((quint64)request["request"].toDouble());
+        const bool compress = !data.isEmpty() && compression.shouldCompress(limiter);
+        const QByteArray compressed = compress ? compressChunk(data) : QByteArray();
+        if (data.isEmpty()) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "A copied file was changed or can't be read");
+            query += "&failed=1";
+        }
+        else if (!compressed.isEmpty()) {
+            query += QString("&size=%1").arg(data.size());
+        }
+
+        const QByteArray& sent = compressed.isEmpty() ? data : compressed;
+        try {
+            clipboardRequest(http, "supply", query, &sent, TRANSFER_TIMEOUT_MS);
+        } catch (const QtNetworkReplyException& e) {
+            // The host doesn't want the data anymore if the paste was canceled there
+            if (!m_Stop && e.getError() != QNetworkReply::ContentNotFoundError) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Unable to upload a pasted file: %s", e.what());
+                sleepFor(RETRY_DELAY_MS);
+            }
+            return;
+        }
+        if (!data.isEmpty()) {
+            compression.update(compress, data.size(), sent.size());
+            sleepFor(limiter.update(sent.size(), timer.elapsed(), !compressed.isEmpty()));
+        }
+    }
+
+    // Returns an empty array on failure
+    static QByteArray readChunk(const Entry& entry, quint64 offset, quint64 length)
+    {
+        // Never mix the content of different versions in one pasted file
+        const QFileInfo info(entry.source);
+        QFile file(entry.source);
+        if (entry.source.isEmpty() || entry.directory || offset >= entry.size || (quint64)info.size() != entry.size ||
+                info.lastModified() != entry.modified || !file.open(QIODevice::ReadOnly) || !file.seek(offset)) {
+            return QByteArray();
+        }
+        return file.read(std::min(length, entry.size - offset));
+    }
+
+    void sleepFor(int milliseconds)
+    {
+        QMutexLocker locker(&m_Lock);
+        const QDeadlineTimer deadline(milliseconds);
+        while (!m_Stop && m_Wake.wait(&m_Lock, deadline)) {
+            // New offers have to wait too
+        }
+    }
+
+    ClipboardSync* m_Parent;
+    QMutex m_Lock;
+    QWaitCondition m_Wake;
+    std::atomic<bool> m_Stop;
+    QVector<Offer> m_Offers;
+    quint64 m_Version;
+    QElapsedTimer m_Clock;
+    std::atomic<qint64> m_CancelTime;
 };
 
 class ClipboardSync::SendThread : public QThread
@@ -779,24 +1206,32 @@ private:
         QJsonObject offer;
         offer["files"] = list;
 
+        const bool defer = m_Parent->m_DeferFiles && canDefer(entries);
         Transfer transfer(m_Parent, "Sending", "files", totalBytes);
-        sendEntries(http, offer, entries, generation, transfer);
+        if (!defer) {
+            sendEntries(http, offer, entries, generation, transfer);
+            return;
+        }
+        const QString id = sendOffer(http, offer, "paste=1", generation, transfer);
+        if (!id.isEmpty()) {
+            m_Parent->m_ServeThread->add(id, entries);
+        }
     }
 
-    void sendEntries(NvHTTP& http, const QJsonObject& offer, const QVector<Entry>& entries,
-                     quint64 generation, Transfer& transfer)
+    // Returns the ID chosen by the host, or an empty string on failure
+    QString sendOffer(NvHTTP& http, const QJsonObject& offer, const QString& query, quint64 generation, Transfer& transfer)
     {
         const QByteArray body = QJsonDocument(offer).toJson(QJsonDocument::Compact);
         QString id;
         for (int attempt = 0; id.isEmpty(); attempt++) {
             if (isCanceled(generation)) {
-                return;
+                return QString();
             }
             try {
-                id = QString::fromLatin1(clipboardRequest(http, "offer", QString(), &body, TRANSFER_TIMEOUT_MS));
+                id = QString::fromLatin1(clipboardRequest(http, "offer", query, &body, TRANSFER_TIMEOUT_MS));
                 if (id.isEmpty()) {
                     transfer.finish("Unable to transfer copied content");
-                    return;
+                    return QString();
                 }
             } catch (const QtNetworkReplyException& e) {
                 // The host rejects us until our session is fully established
@@ -805,8 +1240,18 @@ private:
                     continue;
                 }
                 transfer.finish(describeError(e.getError()));
-                return;
+                return QString();
             }
+        }
+        return id;
+    }
+
+    void sendEntries(NvHTTP& http, const QJsonObject& offer, const QVector<Entry>& entries,
+                     quint64 generation, Transfer& transfer)
+    {
+        const QString id = sendOffer(http, offer, QString(), generation, transfer);
+        if (id.isEmpty()) {
+            return;
         }
 
         const char* error = sendContent(http, id, entries, generation, transfer);
@@ -911,6 +1356,7 @@ private:
         entry.directory = info.isDir();
         entry.size = entry.directory ? 0 : info.size();
         entry.source = info.filePath();
+        entry.modified = info.lastModified();
         entries.append(entry);
 
         if (entry.directory) {
@@ -969,21 +1415,24 @@ std::unique_ptr<ClipboardSync> ClipboardSync::create(const QSharedPointer<NvComp
 #endif
     const bool compressFiles = syncFiles && (support & CLIPBOARD_SUPPORT_COMPRESSION);
 
+    const bool deferFiles = syncFiles && preferences.clipboardDeferFiles && (support & CLIPBOARD_SUPPORT_DEFERRED_FILES);
+
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Clipboard synchronization: text %s, images %s, files %s, compression %s",
-                syncText ? "on" : "off", syncImages ? "on" : "off", syncFiles ? "on" : "off", compressFiles ? "on" : "off");
+                syncText ? "on" : "off", syncImages ? "on" : "off", deferFiles ? "when pasted" : syncFiles ? "on" : "off", compressFiles ? "on" : "off");
     if (!syncText && !syncImages && !syncFiles) {
         return nullptr;
     }
-    return std::unique_ptr<ClipboardSync>(new ClipboardSync(computer, syncText, syncImages, syncFiles, compressFiles, window));
+    return std::unique_ptr<ClipboardSync>(new ClipboardSync(computer, syncText, syncImages, syncFiles, compressFiles, deferFiles, window));
 }
 
 ClipboardSync::ClipboardSync(const QSharedPointer<NvComputer>& computer, bool syncText, bool syncImages, bool syncFiles,
-                             bool compressFiles, SDL_Window* window)
+                             bool compressFiles, bool deferFiles, SDL_Window* window)
     : m_Computer(computer),
       m_SyncText(syncText),
       m_SyncImages(syncImages),
       m_SyncFiles(syncFiles),
       m_CompressFiles(compressFiles),
+      m_DeferFiles(deferFiles),
       m_Window(window),
       m_Focused(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS),
       m_InitialClipboardId(0),
@@ -1000,6 +1449,14 @@ ClipboardSync::ClipboardSync(const QSharedPointer<NvComputer>& computer, bool sy
 {
     m_InitialClipboardId = clipboardId();
 
+    // The other threads use these ones
+    if (m_DeferFiles) {
+        m_PasteThread.reset(new PasteThread(this));
+        m_ServeThread.reset(new ServeThread(this));
+        m_PasteThread->start(QThread::LowPriority);
+        m_ServeThread->start(QThread::LowPriority);
+    }
+
     // Transfers must not compete with decoding and rendering
     m_SendThread->start(QThread::LowPriority);
     m_ReceiveThread->start(QThread::LowPriority);
@@ -1009,6 +1466,10 @@ ClipboardSync::~ClipboardSync()
 {
     m_SendThread->stop();
     m_ReceiveThread->stop();
+    if (m_DeferFiles) {
+        m_PasteThread->stop();
+        m_ServeThread->stop();
+    }
 }
 
 void ClipboardSync::notifyFocusGained()
@@ -1070,6 +1531,12 @@ void ClipboardSync::checkLocalClipboard()
 void ClipboardSync::cancelTransfer()
 {
     ++m_LocalGeneration;
+#ifdef Q_OS_WIN32
+    if (m_DeferFiles) {
+        m_PasteThread->cancel();
+        m_ServeThread->cancel();
+    }
+#endif
 }
 
 bool ClipboardSync::handleEvent()
@@ -1100,6 +1567,15 @@ bool ClipboardSync::handleEvent()
 #endif
     }
     if (hasContent && generation == m_LocalGeneration) {
+#ifdef Q_OS_WIN32
+        if (content.type == ContentType::HostFiles) {
+            // Another thread changes the clipboard. We ignore that change like any other synchronized content.
+            m_PasteThread->offer(content.hostFiles, content.hostSequence);
+            ++m_LocalGeneration;
+            m_LastReceivedText.clear();
+        }
+        else
+#endif
         if (writeClipboard(content)) {
             // The host's content replaces anything that we were still sending
             ++m_LocalGeneration;
@@ -1164,6 +1640,14 @@ void ClipboardSync::pushEvent()
 QString ClipboardSync::stagingRoot()
 {
     return QStandardPaths::writableLocation(QStandardPaths::TempLocation) + "/MoonlightClipboard";
+}
+
+bool ClipboardSync::canDefer(const QVector<Entry>& entries)
+{
+    // Windows has a lower limit for the paths of files that aren't on the disk
+    return std::all_of(entries.begin(), entries.end(), [](const Entry& entry) {
+        return entry.path.size() <= MAX_DEFERRED_PATH_LENGTH;
+    });
 }
 
 bool ClipboardSync::isSafeRelativePath(const QString& path)

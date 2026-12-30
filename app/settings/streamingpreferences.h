@@ -156,6 +156,7 @@ public:
     Q_PROPERTY(bool keepAwake MEMBER keepAwake NOTIFY keepAwakeChanged)
     Q_PROPERTY(bool clipboardSyncText MEMBER clipboardSyncText NOTIFY clipboardSyncTextChanged)
     Q_PROPERTY(bool clipboardSyncFiles MEMBER clipboardSyncFiles NOTIFY clipboardSyncFilesChanged)
+    Q_PROPERTY(bool clipboardDeferFiles MEMBER clipboardDeferFiles NOTIFY clipboardDeferFilesChanged)
     Q_PROPERTY(CaptureSysKeysMode captureSysKeysMode MEMBER captureSysKeysMode NOTIFY captureSysKeysModeChanged)
     Q_PROPERTY(Language language MEMBER language NOTIFY languageChanged);
 
@@ -191,6 +192,7 @@ public:
     bool keepAwake;
     bool clipboardSyncText;
     bool clipboardSyncFiles;
+    bool clipboardDeferFiles;
     int packetSize;
     AudioConfig audioConfig;
     VideoCodecConfig videoCodecConfig;
@@ -241,6 +243,7 @@ signals:
     void keepAwakeChanged();
     void clipboardSyncTextChanged();
     void clipboardSyncFilesChanged();
+    void clipboardDeferFilesChanged();
     void languageChanged();
     void rendererSelectionChanged();
 
